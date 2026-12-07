@@ -71,7 +71,7 @@ class TestVoyageContextualEmbeddings:
         headers = config.validate_environment(
             {}, "voyage-context-4", [], {}, {}, api_key="test-key"
         )
-        assert headers == {"Authorization": "Bearer test-key"}
+        assert headers["Authorization"] == "Bearer test-key"
 
     def test_validate_environment_secret_fallback(self, monkeypatch):
         from litellm.llms.voyage.embedding.transformation_contextual import (
@@ -83,7 +83,7 @@ class TestVoyageContextualEmbeddings:
         headers = config.validate_environment(
             {}, "voyage-context-4", [], {}, {}, api_key=None
         )
-        assert headers == {"Authorization": "Bearer secret-key"}
+        assert headers["Authorization"] == "Bearer secret-key"
 
     def test_nested_list_passthrough(self):
         from litellm.llms.voyage.embedding.transformation_contextual import (

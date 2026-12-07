@@ -1,8 +1,15 @@
+import json
+
+import httpx
 import pytest
 
+import litellm
+from litellm._version import version
+from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.llms.voyage.common_utils import (
     MONGODB_API_BASE,
     VOYAGE_API_BASE,
+    extract_error_detail,
     get_default_base_url,
     get_voyage_api_key,
 )
@@ -189,3 +196,86 @@ def test_get_voyage_api_key_prefers_env_vars_in_documented_order(monkeypatch):
     monkeypatch.setenv("VOYAGE_API_KEY", "first")
     assert get_voyage_api_key() == "first"
     assert get_voyage_api_key("explicit") == "explicit"
+
+
+DETAIL_TEXT = "Model voyage-nonexistent-9 is not supported."
+DETAIL_BODY = json.dumps({"detail": DETAIL_TEXT})
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        (DETAIL_BODY, DETAIL_TEXT),
+        ("upstream connect error", "upstream connect error"),
+        ("", ""),
+        ('{"detail": ""}', '{"detail": ""}'),
+        ('{"error": "no detail key"}', '{"error": "no detail key"}'),
+        ('{"detail": [{"msg": "field required"}]}', '{"detail": [{"msg": "field required"}]}'),
+    ],
+)
+def test_extract_error_detail_unwraps_only_a_string_detail(body, expected):
+    assert extract_error_detail(body) == expected
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        VoyageEmbeddingConfig(),
+        VoyageContextualEmbeddingConfig(),
+        VoyageMultimodalEmbeddingConfig(),
+        VoyageRerankConfig(),
+    ],
+    ids=["embedding", "contextual", "multimodal", "rerank"],
+)
+def test_error_class_carries_the_detail_text_of_a_voyage_error_body(config):
+    error = config.get_error_class(DETAIL_BODY, 400, {})
+
+    assert error.status_code == 400
+    assert error.message == DETAIL_TEXT
+
+
+EMBEDDING_REPLY = {
+    "object": "list",
+    "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2]}],
+    "model": "m",
+    "usage": {"total_tokens": 1},
+}
+RERANK_REPLY = {"data": [{"index": 0, "relevance_score": 0.5}], "usage": {"total_tokens": 1}}
+
+
+def _call_embedding(model: str, input: object, client: HTTPHandler) -> None:
+    litellm.embedding(model=model, input=input, api_key="pa-test", client=client)
+
+
+def _call_rerank(model: str, input: object, client: HTTPHandler) -> None:
+    litellm.rerank(model=model, query="q", documents=["a", "b"], api_key="pa-test", client=client)
+
+
+@pytest.mark.parametrize(
+    ("model", "input", "reply", "call"),
+    [
+        ("voyage/voyage-4", ["hello"], EMBEDDING_REPLY, _call_embedding),
+        ("voyage/voyage-context-4", ["hello"], EMBEDDING_REPLY, _call_embedding),
+        (
+            "voyage/voyage-multimodal-3.5",
+            [{"content": [{"type": "text", "text": "hello"}]}],
+            EMBEDDING_REPLY,
+            _call_embedding,
+        ),
+        ("voyage/rerank-3", None, RERANK_REPLY, _call_rerank),
+    ],
+    ids=["embedding", "contextual", "multimodal", "rerank"],
+)
+def test_every_voyage_request_names_its_model_and_this_wrapper_on_the_wire(model, input, reply, call):
+    seen: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json=reply)
+
+    call(model, input, HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(respond))))
+
+    assert len(seen) == 1
+    request = seen[0]
+    assert request.headers["X-Voyage-Model"] == json.loads(request.content)["model"]
+    assert request.headers["X-Voyage-Wrapper"] == f"litellm/{version}"
